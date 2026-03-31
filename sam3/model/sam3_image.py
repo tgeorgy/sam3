@@ -116,7 +116,11 @@ class Sam3Image(torch.nn.Module):
         """Retrieve correct image features from backbone output."""
         if "backbone_fpn" in backbone_out:
             if "id_mapping" in backbone_out and backbone_out["id_mapping"] is not None:
-                img_ids = backbone_out["id_mapping"][img_ids]
+                id_map = backbone_out["id_mapping"]
+                # Apply modulo for circular-buffer support: when img_batch is kept as a
+                # compact rolling window (e.g. 1 frame for streaming), img_ids are still
+                # absolute frame indices, so we wrap them before looking up the mapping.
+                img_ids = id_map[img_ids % len(id_map)]
                 # If this assert fails, it likely means we're requesting different img_ids (perhaps a different frame?)
                 # We currently don't expect this to happen. We could technically trigger a recompute here,
                 # but likely at the cost of a cpu<->gpu sync point, which would deteriorate perf
@@ -135,27 +139,36 @@ class Sam3Image(torch.nn.Module):
         # Image features not available in backbone output, so we compute them on the fly
         # This case likely occurs for video. In that case, we want to forward only the current frame
         img_batch = backbone_out["img_batch_all_stages"]
+        img_batch_size = len(img_batch)
         if img_ids.numel() > 1:
             # Only forward backbone on unique image ids to avoid repetitive computation
             unique_ids, _ = torch.unique(img_ids, return_inverse=True)
         else:
             unique_ids, _ = img_ids, slice(None)
+        # Apply modulo for circular-buffer support: when img_batch is a compact rolling
+        # window the absolute frame index wraps around to the occupied slot.
+        # This is a no-op when img_batch contains all frames (normal batch mode).
+        unique_ids_mod = (
+            unique_ids % img_batch_size
+            if isinstance(unique_ids, torch.Tensor)
+            else unique_ids
+        )
         # Compute the image features on those unique image ids
         # note: we allow using a list (or other indexable types) of tensors as img_batch
         # (e.g. for async frame loading in demo). In this case we index img_batch.tensors directly
         if isinstance(img_batch, torch.Tensor):
-            image = img_batch[unique_ids]
-        elif unique_ids.numel() == 1:
-            image = img_batch[unique_ids.item()].unsqueeze(0)
+            image = img_batch[unique_ids_mod]
+        elif unique_ids_mod.numel() == 1:
+            image = img_batch[unique_ids_mod.item()].unsqueeze(0)
         else:
-            image = torch.stack([img_batch[i] for i in unique_ids.tolist()])
+            image = torch.stack([img_batch[i] for i in unique_ids_mod.tolist()])
         # `img_batch` might be fp16 and offloaded to CPU
         image = image.to(dtype=torch.float32, device=self.device)
         # Next time we call this function, we want to remember which indices we computed
         id_mapping = torch.full(
-            (len(img_batch),), -1, dtype=torch.long, device=self.device
+            (img_batch_size,), -1, dtype=torch.long, device=self.device
         )
-        id_mapping[unique_ids] = torch.arange(len(unique_ids), device=self.device)
+        id_mapping[unique_ids_mod] = torch.arange(len(unique_ids), device=self.device)
         backbone_out = {
             **backbone_out,
             **self.backbone.forward_image(image),
@@ -479,7 +492,9 @@ class Sam3Image(torch.nn.Module):
             # Apply id_mapping to img_ids if backbone features were recomputed
             seg_img_ids = find_input.img_ids
             if "id_mapping" in backbone_out and backbone_out["id_mapping"] is not None:
-                seg_img_ids = backbone_out["id_mapping"][seg_img_ids]
+                id_map = backbone_out["id_mapping"]
+                # Apply modulo for circular-buffer support (no-op in normal batch mode)
+                seg_img_ids = id_map[seg_img_ids % len(id_map)]
             self._run_segmentation_heads(
                 out=out,
                 backbone_out=backbone_out,

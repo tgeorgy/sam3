@@ -303,6 +303,10 @@ class Sam3MultiplexBase(Sam3VideoBase):
         )
         self.allow_unoccluded_to_suppress = allow_unoccluded_to_suppress
         self.suppress_det_close_to_boundary = suppress_det_close_to_boundary
+        # Optional list of [x1, y1, x2, y2] normalised boxes. When set, only
+        # detections whose box intersects at least one zone are kept.  Set by
+        # StreamingTracker; None means no filtering.
+        self.spawn_zone_filter: list | None = None
         self.decrease_trk_keep_alive_for_empty_masklets = (
             decrease_trk_keep_alive_for_empty_masklets
         )
@@ -738,6 +742,23 @@ class Sam3MultiplexBase(Sam3VideoBase):
             keep = self._suppress_detections_close_to_boundary(pred_boxes_xyxy)
             pos_pred_mask = pos_pred_mask & keep
 
+        if self.spawn_zone_filter:
+            # Keep only detections whose box intersects at least one spawn zone.
+            # Use unbind(-1) to split coords — matches pred_boxes_xyxy shape
+            # regardless of whether it is [N, 4] or [B, N, 4].
+            zones = torch.tensor(
+                self.spawn_zone_filter,
+                dtype=pred_boxes_xyxy.dtype,
+                device=pred_boxes_xyxy.device,
+            )  # [Z, 4] xyxy normalised
+            bx1, by1, bx2, by2 = pred_boxes_xyxy.unbind(-1)  # each [..., N]
+            zx1, zy1, zx2, zy2 = zones.unbind(-1)            # each [Z]
+            in_any_zone = (
+                (bx2[..., None] > zx1) & (bx1[..., None] < zx2) &
+                (by2[..., None] > zy1) & (by1[..., None] < zy2)
+            ).any(dim=-1)  # [..., N]
+            pos_pred_mask = pos_pred_mask & in_any_zone
+
         det_out = {
             "bbox": pred_boxes_xyxy,
             "mask": pred_masks,
@@ -785,8 +806,12 @@ class Sam3MultiplexBase(Sam3VideoBase):
         backbone_cache["sam2_backbone_out"] = sam2_backbone_out
 
         with torch.profiler.record_function("run_backbone_and_detection.feature_cache"):
+            # Use modulo indexing for circular-buffer support: when img_batch.tensors is
+            # kept as a compact rolling window (e.g. 1 frame for streaming), the absolute
+            # frame_idx wraps to the occupied slot.  No-op when tensors holds all frames.
+            img_tensors = input_batch.img_batch.tensors
             feature_cache[frame_idx] = (
-                input_batch.img_batch.tensors[frame_idx],
+                img_tensors[frame_idx % len(img_tensors)],
                 backbone_cache,
             )
         # remove from `feature_cache` old features to save GPU memory

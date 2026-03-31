@@ -724,6 +724,20 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
             out_sam2_probs = torch.index_select(out_sam2_probs, 0, keep_idx)
             out_binary_masks = torch.index_select(out_binary_masks, 0, keep_idx_gpu)
 
+        # apply non-overlapping constraints on the existing masklets
+        if out_binary_masks.shape[0] > 1:
+            assert len(out_binary_masks) == len(out_sam2_probs)
+            out_binary_masks = (
+                self.tracker._apply_object_wise_non_overlapping_constraints(
+                    out_binary_masks.unsqueeze(1),
+                    out_sam2_probs.unsqueeze(1).to(out_binary_masks.device),
+                    background_value=0,
+                ).squeeze(1)
+            ) > 0
+
+        if len(curr_obj_ids) > 0:
+            # Compute boxes from the final masks (after non-overlapping constraints)
+            # so that boxes match what the caller sees in out_binary_masks.
             if perflib.is_enabled:
                 out_boxes_xyxy = perf_masks_to_boxes(
                     out_binary_masks, out_obj_ids.tolist()
@@ -737,17 +751,6 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
             out_boxes_xywh[..., 1] /= H_video
             out_boxes_xywh[..., 2] /= W_video
             out_boxes_xywh[..., 3] /= H_video
-
-        # apply non-overlapping constraints on the existing masklets
-        if out_binary_masks.shape[0] > 1:
-            assert len(out_binary_masks) == len(out_sam2_probs)
-            out_binary_masks = (
-                self.tracker._apply_object_wise_non_overlapping_constraints(
-                    out_binary_masks.unsqueeze(1),
-                    out_sam2_probs.unsqueeze(1).to(out_binary_masks.device),
-                    background_value=0,
-                ).squeeze(1)
-            ) > 0
 
         prod_outputs = {}
         if self.running_in_prod:

@@ -14,9 +14,22 @@ def flash_attn_func_op(
     return fa3(q, k, v)
 
 
+def _is_hopper_gpu():
+    if not torch.cuda.is_available():
+        return False
+    # Hopper is compute capability 9.x
+    major, _ = torch.cuda.get_device_capability()
+    return major >= 9
+
+
 def flash_attn_func(q, k, v):
-    dtype = torch.float8_e4m3fn
-    return flash_attn_func_op(q.to(dtype), k.to(dtype), v.to(dtype)).to(q.dtype)
+    if _is_hopper_gpu():
+        dtype = torch.float8_e4m3fn
+        return flash_attn_func_op(q.to(dtype), k.to(dtype), v.to(dtype)).to(q.dtype)
+    else:
+        # Ampere/Ada only support fp16/bf16; skip fp8 cast.
+        # Ensure k and v share q's dtype (cross-attention paths can mix dtypes).
+        return flash_attn_func_op(q, k.to(q.dtype), v.to(q.dtype))
 
 
 @flash_attn_func_op.register_fake
